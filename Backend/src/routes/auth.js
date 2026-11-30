@@ -1,3 +1,4 @@
+const { isStoreKey, hashKey } = require('../helpers/storeKeys')
 const jwt = require('jsonwebtoken')
 const utils = require('../../utils.js')
 
@@ -14,6 +15,25 @@ const db = require('../models/db.js');
 
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID;
 const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET;
+
+/**
+ * GET /auth/google/config — the client id, for the browser to use.
+ *
+ * So the front end needs nothing configured at all. A client id is public by
+ * design: it travels in the query string of every Google sign-in and is
+ * readable in any browser that has ever done one. The secret stays here and
+ * never leaves.
+ *
+ * This is what lets the redirect come back to logistics.obana.africa rather
+ * than to the API: the browser still talks to Google directly, it just asks us
+ * who to say it is first. Nothing is set in the hosting platform, and changing
+ * the id is an environment variable on this service and a restart.
+ */
+router.get('/google/config', (req, res) => {
+  const clientId = String(process.env.GOOGLE_CLIENT_ID || '').trim();
+  res.set('Cache-Control', 'public, max-age=300');
+  return res.json({ client_id: clientId || null, enabled: Boolean(clientId) });
+});
 
 // POST /auth/google_token/callback
 router.post('/google_token/callback', async (req, res) => {
@@ -48,12 +68,33 @@ router.post('/google_token/callback', async (req, res) => {
     let user = null;
 
     if (user_check) {
-      // Use the same logic as loginAfterOtpVerification
+      // Use the same logic as loginHelper
       user = await getUser(user_check.email, null, true, req, res, user_check.id);
     }
 
     if (!user) {
-      return res.status(401).json({ error: 'User not found. Please register.' });
+      /* No account yet. Refusing here was the whole of "sign up with Google":
+         Google had just proved who they are, and we sent them away to type it
+         all in again. Hand back what Google told us, with a short-lived token
+         that says we verified this address, and let the signup form open
+         already filled in. The token is what makes a password unnecessary —
+         it cannot be minted by anyone who has not been through Google. */
+      const [first_name = '', ...rest] = String(profile.name || '').trim().split(/\s+/);
+      const googleToken = jwt.sign(
+        { email, provider: 'google', purpose: 'signup' },
+        process.env.ACCESS_TOKEN_SECRET,
+        { expiresIn: '20m' }
+      );
+      return res.status(200).json({
+        needs_signup: true,
+        google_token: googleToken,
+        profile: {
+          email,
+          first_name: profile.given_name || first_name,
+          last_name: profile.family_name || rest.join(' '),
+          picture: profile.picture || null
+        }
+      });
     }    // Optionally update user info from Google profile
 
     // 4. Generate your app's tokens (JWT, etc.)
@@ -209,7 +250,7 @@ router.get(
       }
 
       try {
-        // Success → generate tokens
+        
         const authDetail = await userController.createAuthDetail(
           user.toJSON ? user.toJSON() : user
         );
@@ -241,12 +282,65 @@ const authenticateToken = async (req, res, next) => {
   const storeName = req.query.store_name
   const { tenant, endpoint } = req.params.tenant ? await getTenantAndEndpoint(req.params, res) : { endpoint: null, tenant: null }
 
-  if (!(token || storeName || endpoint?.require_authentication)) {
+  if (!(token)) {
     return res.status(401).send(
       utils.responseError('Authentication failed')
     )
   }
   if (token) {
+    if (isStoreKey(token)) {
+        // Store keys are for integrations only: quotes, shipments of their own store, tracking and cancelling.
+        const path = String(req.originalUrl || '').split('?')[0]
+        const allowed = (req.method === 'POST' && /^\/shipments\/?$/.test(path)) ||
+            /^\/shipments\/(track|cancel)\//.test(path) ||
+            /^\/routes\/(match|quote)\/?$/.test(path) ||
+            /^\/stores\/me(\/|$)/.test(path)
+        if (!allowed) {
+            return res.status(403).send(utils.responseError('Store API keys can only be used for quotes, shipments and tracking'));
+        }
+        try {
+            const store = await db.stores.findOne({ where: { api_key_hash: hashKey(token) } });
+            if (store && store.status === 'active') {
+                const user = await getUser(null, null, true, req, res, store.owner_user_id);
+                if (user) {
+                    req.user = user;
+                    req.store = store;
+                    req.authMethod = 'store_key';
+                    // Record usage at most every 5 minutes.
+                    if (!store.last_used_at || Date.now() - new Date(store.last_used_at).getTime() > 5 * 60 * 1000) {
+                        store.update({ last_used_at: new Date() }).catch(() => {});
+                    }
+                    return next();
+                }
+            }
+        } catch (error) {
+            console.error('Store key authentication error:', error);
+        }
+        return res.status(403).send(utils.responseError('Invalid or paused store API key'));
+    }
+    if (token.startsWith('OBN-')) {
+        try {
+            const apiKeyAttribute = await db.attributes.findOne({ where: { slug: 'api_key' } });
+            if (apiKeyAttribute) {
+                const userAttribute = await db.user_attributes.findOne({
+                    where: { attribute_id: apiKeyAttribute.id, value: token },
+                    include: [{ model: db.users, as: 'user' }]
+                });
+
+                if (userAttribute && userAttribute.user) {
+                    const user = await getUser(null, null, true, req, res, userAttribute.user.id);
+                    req.user = user;
+                    req.authMethod = 'api_key';
+                    return next();
+                }
+            }
+        } catch (error) {
+            console.error('API Key authentication error:', error);
+        }
+        return res.status(403).send(utils.responseError('Invalid or inactive API key'));
+    }
+
+    
     jwt.verify(token, process.env.ACCESS_TOKEN_SECRET, (error, user) => {
       if (error) {
 
@@ -255,28 +349,13 @@ const authenticateToken = async (req, res, next) => {
         )
       }
       req.user = user
+      req.authMethod = 'jwt'
       next()
     })
     return
   }
 
-  if (storeName) {
-    const store = await storeController.authStore(storeName)
-    if (!store) {
-      return res.status(403).send(
-        utils.responseError('Access denied')
-      )
-    }
 
-    req.user = store.user
-    next()
-  } else if (endpoint.require_authentication) {
-    if (endpoint.require_authentication !== 'false')
-      return res.status(403).send(
-        utils.responseError('Access denied')
-      )
-    next()
-  }
 }
 
 const verifyRole = allowedRoles => {
@@ -284,7 +363,9 @@ const verifyRole = allowedRoles => {
     if (!req.user) {
       return res.status(401).json({ message: 'Unauthorized access' });
     }
-
+    if (req.user.email == (process.env.LOGISTICS_EMAIL || "shipment@obana.africa")) {
+      return next()
+    }
     if (!allowedRoles.includes(req.user.role)) {
       return res.status(403).json({ message: 'Access denied' });
     }

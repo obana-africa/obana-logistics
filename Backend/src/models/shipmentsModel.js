@@ -19,10 +19,21 @@ module.exports = (sequelize, DataTypes) => {
             allowNull: false,
             comment: 'Platform order ID that groups multiple vendor shipments'
         },
-        
+        external_shipment_id: {
+            type: DataTypes.STRING(50),
+            allowNull: true,
+            comment: 'ZOHO Shipment ID'
+        },
+
         user_id: {
             type: DataTypes.STRING(50),
-            allowNull: false
+            allowNull: true
+        },
+
+        tenant_id: {
+            type: DataTypes.INTEGER,
+            allowNull: true,
+            comment: 'Tenant ID for API-based shipment creation'
         },
         
         
@@ -112,6 +123,9 @@ module.exports = (sequelize, DataTypes) => {
         status: {
             type: DataTypes.ENUM(
                 'pending',           // Created but not processed
+                'confirmed',         // Confirmed and ready for pickup/dispatch
+                'picked_up',
+                'dispatched',
                 'in_transit',        // On the way to hub/customer
                 'delivered',         // Successfully delivered
                 'failed',            // Delivery failed
@@ -119,6 +133,15 @@ module.exports = (sequelize, DataTypes) => {
                 'returned'           // Returned to vendor
             ),
             defaultValue: 'pending'
+        },
+        /* Air waybills, invoices, photographs of the goods — the papers a
+           shipment is about, kept with the shipment rather than in a chat
+           thread one person can see.
+           Each: { id, url, name, kind, note, uploadedAt, uploadedBy }. */
+        documents: {
+            type: DataTypes.JSONB,
+            allowNull: false,
+            defaultValue: []
         },
         // // Timestamps for tracking
         // pickup_scheduled_at: {
@@ -152,6 +175,12 @@ module.exports = (sequelize, DataTypes) => {
             allowNull: true
         },
         
+        awb_number: {
+            type: DataTypes.STRING(64),
+            allowNull: true,
+            comment: 'Air waybill number, taken from the AWB document attached to the shipment.'
+        },
+
         metadata: {
             type: DataTypes.JSON,
             allowNull: true,

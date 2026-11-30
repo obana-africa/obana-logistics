@@ -39,13 +39,13 @@ const db = {}
 db.Sequelize = Sequelize
 db.sequelize = sequelize
 
-
+db.tenants = require('./tenantModel.js')(sequelize, DataTypes)
 db.users = require('./userModel.js')(sequelize, DataTypes)
 db.tokens = require('./tokenModel.js')(sequelize, DataTypes)
 db.roles = require('./roleModel.js')(sequelize, DataTypes)
 db.scopes = require('./scopeModel.js')(sequelize, DataTypes)
 db.role_scopes = require('./roleScopeModel.js')(sequelize, DataTypes)
-
+db.requests = require('./requestModel.js')(sequelize, DataTypes)
 db.attributes = require('./attributeModel.js')(sequelize, DataTypes)
 db.user_attributes = require('./userAttributeModel.js')(sequelize, DataTypes)
 
@@ -55,11 +55,16 @@ db.addresses = require('./addressModel.js')(sequelize, DataTypes)
 db.agents = require('./agentModel.js')(sequelize, DataTypes)
 
 db.shipment_tracking = require('./shipmentTrackingModel.js')(sequelize, DataTypes)
+db.shipment_drafts = require('./shipmentDraftModel.js')(sequelize, DataTypes)
 // db.driver_assignment = require('./driverAssignmentModel.js')(sequelize, DataTypes)
 db.shipment_items = require('./shipmentItemsModel.js')(sequelize, DataTypes)
 db.shippings = require('./shipmentsModel.js')(sequelize, DataTypes)
-db.verifications = require('./verificationModel.js')(sequelize, DataTypes)
 db.route_templates = require('./routeTemplateModel.js')(sequelize, DataTypes)
+db.partners = require('./partnerModel.js')(sequelize, DataTypes)
+db.quotes = require('./quoteModel.js')(sequelize, DataTypes)
+db.stores = require('./storeModel.js')(sequelize, DataTypes)
+db.store_webhook_deliveries = require('./storeWebhookDeliveryModel.js')(sequelize, DataTypes)
+require('../helpers/storeWebhooks').registerStoreWebhooks(db)
 // Sync database with force: false and alter: false to avoid enum conflicts
 const syncDatabase = async () => {
     try {
@@ -138,6 +143,16 @@ syncDatabase();
     db.agents.hasMany(db.shippings, {
         foreignKey: 'agent_id',
         as: 'assigned_shipments'
+    });
+
+    // Route Template preferred driver association
+    db.route_templates.belongsTo(db.drivers, {
+        foreignKey: 'preferred_driver_id',
+        as: 'preferred_driver'
+    });
+
+    db.drivers.hasMany(db.route_templates, {
+        foreignKey: 'preferred_driver_id'
     });
     
     

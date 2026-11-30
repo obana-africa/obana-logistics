@@ -1,10 +1,13 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useCallback, useState, useSyncExternalStore } from "react";
 import Link from "next/link";
 import Image from "next/image";
+import { Menu, X } from "lucide-react";
 import { Button } from "@/components/ui";
-import { Package, Search, X } from "lucide-react";
+import TrackingModal from "@/components/home/TrackingModal";
+import { useAuth } from "@/lib/authContext";
+import { dashboardFor } from "@/lib/site";
 
 interface NavigationProps {
 	isAuthenticated: boolean;
@@ -12,106 +15,89 @@ interface NavigationProps {
 	logout: () => void;
 }
 
-export default function Navigation({
-	isAuthenticated,
-	getDashboardLink,
-	logout,
-}: NavigationProps) {
-	// eslint-disable-next-line @typescript-eslint/no-unused-vars
-	const [scrolled, setScrolled] = useState(false);
-	const [showTrackingModal, setShowTrackingModal] = useState(false);
-	const [trackingId, setTrackingId] = useState("");
+const NAV_LINKS = [
+	{ href: "/#services", label: "Services" },
+	{ href: "/#features", label: "Features" },
+	{ href: "/docs", label: "Developers" },
+	{ href: "/route-match", label: "Get Quote" },
+];
+
+const subscribeNothing = () => () => {};
+const readTrackParam = () => new URLSearchParams(window.location.search).get("track");
+
+export default function Navigation(props: Partial<NavigationProps> = {}) {
+	// Pages may pass the sign-in state; the landing page lets the header read it itself.
+	const auth = useAuth();
+	const isAuthenticated = props.isAuthenticated ?? auth.isAuthenticated;
+	const getDashboardLink = props.getDashboardLink ?? (() => dashboardFor(auth.user));
+	const logout = props.logout ?? auth.logout;
+
+	// Sign-in state lives in the browser: show it only after hydration so server and client HTML match.
+	const mounted = useSyncExternalStore(subscribeNothing, () => true, () => false);
+	const signedIn = mounted && isAuthenticated;
+
+	// Links in emails and WhatsApp messages arrive as /?track=OBN-… and open tracking straight away.
+	const linkedReference = useSyncExternalStore(subscribeNothing, readTrackParam, () => null);
+	const [linkDismissed, setLinkDismissed] = useState(false);
+	const [trackingOpen, setTrackingOpen] = useState(false);
 	const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-	useEffect(() => {
-		const handleScroll = () => {
-			setScrolled(window.scrollY > 20); // smaller threshold since bg is always there
-		};
-		window.addEventListener("scroll", handleScroll);
-		return () => window.removeEventListener("scroll", handleScroll);
+	const fromLink = Boolean(linkedReference) && !linkDismissed;
+	const closeTracking = useCallback(() => {
+		setTrackingOpen(false);
+		setLinkDismissed(true);
 	}, []);
-
-	const handleTrackShipment = (e: React.FormEvent) => {
-		e.preventDefault();
-		if (trackingId.trim()) {
-			console.log("Tracking ID:", trackingId);
-			// router.push(`/track/${trackingId}`);
-			setShowTrackingModal(false);
-			setTrackingId("");
-		}
+	const openTracking = () => {
+		setLinkDismissed(true);
+		setTrackingOpen(true);
+		setMobileMenuOpen(false);
 	};
+
+	const linkClass = "text-sm font-medium text-slate-700 hover:text-slate-900 transition-colors";
 
 	return (
 		<>
-			<nav
-				className={`fixed top-0 left-0 right-0 z-50 transition-all duration-300 bg-white shadow-sm`}
-			>
-				<div className="max-w-7xl mx-auto px-5  py-4 flex items-center justify-between">
+			<nav className="fixed top-0 left-0 right-0 z-50 transition-all duration-300 bg-white shadow-sm">
+				<div className="max-w-7xl mx-auto px-6 sm:px-8 py-5 flex items-center justify-between">
 					{/* Logo */}
-					<Link href="/" className="flex items-center">
-						<Image
-							src="/logo.svg"
-							alt="Obana Logistics Logo"
-							width={140}
-							height={48}
-							className="h-10 w-auto"
-							priority
-						/>
+					<Link href="/" className="flex items-center" aria-label="Obana Logistics home">
+						<Image src="/logo-blue.png" alt="Obana Logistics" width={140} height={48} className="h-10 w-auto" priority />
 					</Link>
 
 					{/* Desktop Navigation */}
-					<div className="hidden md:flex items-center space-x-8">
-						<Link
-							href="#services"
-							className="font-medium text-black hover:text-amber-600 transition-colors"
-						>
-							Services
-						</Link>
-						<Link
-							href="#features"
-							className="font-medium text-black hover:text-amber-600 transition-colors"
-						>
-							Features
-						</Link>
-						<button
-							onClick={() => setShowTrackingModal(true)}
-							className="font-medium text-black hover:text-amber-600 transition-colors"
-						>
+					<div className="hidden md:flex items-center space-x-10">
+						{NAV_LINKS.map((l) => (
+							<Link key={l.href} href={l.href} className={linkClass}>
+								{l.label}
+							</Link>
+						))}
+						<button onClick={openTracking} className={linkClass}>
 							Track Shipment
 						</button>
 					</div>
 
 					{/* Desktop Auth Buttons */}
-					<div className="hidden md:flex items-center space-x-4">
-						{isAuthenticated ? (
+					<div className="hidden md:flex items-center gap-3">
+						{signedIn ? (
 							<>
 								<Link href={getDashboardLink()}>
-									<Button
-										variant="primary"
-										className="bg-blue-600 hover:bg-blue-700 text-white px-6"
-									>
+									<Button variant="primary" className="bg-[#1B3E5D] hover:bg-[#162f47] text-white px-6">
 										Dashboard
 									</Button>
 								</Link>
-								<button
-									onClick={logout}
-									className="text-slate-600 hover:text-slate-900 font-medium"
-								>
+								<button onClick={logout} className="text-sm text-slate-600 hover:text-slate-900 font-medium">
 									Logout
 								</button>
 							</>
 						) : (
 							<>
 								<Link href="/auth/login">
-									<Button variant="ghost" className="text-black">
+									<Button variant="ghost" className="text-sm font-medium text-slate-700 hover:text-slate-900 border border-slate-200 px-5">
 										Sign In
 									</Button>
 								</Link>
 								<Link href="/auth/signup">
-									<Button
-										variant="primary"
-										className="bg-[#1B3E5D] text-slate-900 px-6"
-									>
+									<Button variant="primary" className="bg-[#1B3E5D] hover:bg-[#162f47] text-white px-6 text-sm font-medium">
 										Get Started
 									</Button>
 								</Link>
@@ -119,97 +105,56 @@ export default function Navigation({
 						)}
 					</div>
 
-					{/* Mobile - only one button + menu icon */}
+					{/* Mobile - one button + menu icon */}
 					<div className="md:hidden flex items-center gap-3">
-						{isAuthenticated ? (
-							<Link href={getDashboardLink()}>
-								<Button
-									variant="primary"
-									size="sm"
-									className=" text-white px-5 py-2 text-sm"
-								>
-									Dashboard
-								</Button>
-							</Link>
-						) : (
-							<Link href="/auth/signup">
-								<Button
-									variant="primary"
-									size="sm"
-									className="bg-[#1B3E5D] text-slate-900 px-5 py-2 text-sm"
-								>
-									Get Started
-								</Button>
-							</Link>
-						)}
-
-						{/* <button
+						<Link href={signedIn ? getDashboardLink() : "/auth/signup"}>
+							<Button variant="primary" size="sm" className="bg-[#1B3E5D] text-white px-5 py-2 text-sm">
+								{signedIn ? "Dashboard" : "Get Started"}
+							</Button>
+						</Link>
+						<button
 							onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
-							className="text-black p-1"
+							className="p-2 rounded-lg text-slate-700 hover:bg-slate-100 transition-colors"
+							aria-label={mobileMenuOpen ? "Close menu" : "Open menu"}
+							aria-expanded={mobileMenuOpen}
 						>
-							<Menu className="h-7 w-7" />
-						</button> */}
+							{mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
+						</button>
 					</div>
 				</div>
 
 				{/* Mobile Menu Dropdown */}
 				{mobileMenuOpen && (
-					<div className="md:hidden bg-white border-t shadow-lg">
-						<div className="px-5 py-6 space-y-5">
-							<Link
-								href="#services"
-								className="block text-black hover:text-amber-600 font-medium"
-								onClick={() => setMobileMenuOpen(false)}
-							>
-								Services
-							</Link>
-							<Link
-								href="#features"
-								className="block text-black hover:text-amber-600 font-medium"
-								onClick={() => setMobileMenuOpen(false)}
-							>
-								Features
-							</Link>
-							<button
-								onClick={() => {
-									setShowTrackingModal(true);
-									setMobileMenuOpen(false);
-								}}
-								className="block text-black hover:text-amber-600 font-medium w-full text-left"
-							>
+					<div className="md:hidden bg-white border-t border-slate-100 shadow-lg">
+						<div className="px-6 py-4 space-y-1">
+							{NAV_LINKS.map((l) => (
+								<Link key={l.href} href={l.href} className="block rounded-lg px-2 py-3 text-base font-medium text-slate-700 hover:bg-slate-50" onClick={() => setMobileMenuOpen(false)}>
+									{l.label}
+								</Link>
+							))}
+							<button onClick={openTracking} className="block w-full rounded-lg px-2 py-3 text-left text-base font-medium text-slate-700 hover:bg-slate-50">
 								Track Shipment
 							</button>
 
-							{/* Mobile auth actions */}
-							{isAuthenticated ? (
+							{signedIn ? (
 								<button
 									onClick={() => {
 										logout();
 										setMobileMenuOpen(false);
 									}}
-									className="block text-black hover:text-slate-900 font-medium w-full text-left pt-4 border-t"
+									className="mt-3 block w-full border-t pt-4 text-left text-base font-medium text-rose-600"
 								>
 									Logout
 								</button>
 							) : (
-								<div className="pt-4 border-t space-y-4">
-									<Link
-										href="/auth/login"
-										className="block"
-										onClick={() => setMobileMenuOpen(false)}
-									>
-										<Button variant="ghost" className="w-full">
+								<div className="pt-4 mt-3 border-t space-y-3">
+									<Link href="/auth/login" className="block" onClick={() => setMobileMenuOpen(false)}>
+										<Button variant="ghost" className="w-full border border-slate-200">
 											Sign In
 										</Button>
 									</Link>
-									<Link
-										href="/auth/signup"
-										className="block"
-										onClick={() => setMobileMenuOpen(false)}
-									>
-										<Button className="w-full bg-amber-500 hover:bg-amber-600 text-slate-900">
-											Get Started
-										</Button>
+									<Link href="/auth/signup" className="block" onClick={() => setMobileMenuOpen(false)}>
+										<Button className="w-full bg-[#1B3E5D] hover:bg-[#162f47] text-white">Get Started</Button>
 									</Link>
 								</div>
 							)}
@@ -218,65 +163,7 @@ export default function Navigation({
 				)}
 			</nav>
 
-			{/* Tracking Modal - unchanged */}
-			{showTrackingModal && (
-				<div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-99 flex items-center justify-center p-4">
-					<div className="bg-white rounded-2xl max-w-md w-full p-8 shadow-2xl relative animate-in fade-in zoom-in-95 duration-200">
-						<button
-							onClick={() => setShowTrackingModal(false)}
-							className="absolute top-5 right-5 text-slate-400 hover:text-black"
-						>
-							<X className="w-6 h-6" />
-						</button>
-
-						<div className="flex items-center justify-center w-16 h-16 bg-blue-900 rounded-2xl mx-auto mb-6">
-							<Package className="w-8 h-8 text-white" />
-						</div>
-
-						<h2 className="text-2xl font-bold text-slate-900 text-center mb-2">
-							Track Your Shipment
-						</h2>
-						<p className="text-slate-600 text-center mb-8">
-							Enter your tracking ID to get real-time updates
-						</p>
-
-						<form onSubmit={handleTrackShipment} className="space-y-5">
-							<div>
-								<label className="block text-sm font-medium text-black mb-2">
-									Tracking ID
-								</label>
-								<input
-									type="text"
-									value={trackingId}
-									onChange={(e) => setTrackingId(e.target.value)}
-									placeholder="e.g., OB123456789NG"
-									className="w-full px-4 py-3 border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
-									required
-								/>
-							</div>
-
-							<Button
-								type="submit"
-								className="w-full bg-[#1B3E5D] text-white py-3 rounded-xl font-medium"
-							>
-								<Search className="w-5 h-5 mr-2" />
-								Track Package
-							</Button>
-						</form>
-
-						<p className="text-sm text-slate-500 text-center mt-6">
-							Don&apos;t have a tracking ID?{" "}
-							<Link
-								href="/auth/signup"
-								className="text-blue-600 hover:underline font-medium"
-								onClick={() => setShowTrackingModal(false)}
-							>
-								Create a shipment
-							</Link>
-						</p>
-					</div>
-				</div>
-			)}
+			<TrackingModal open={trackingOpen || fromLink} onClose={closeTracking} reference={fromLink ? (linkedReference ?? undefined) : undefined} />
 		</>
 	);
 }

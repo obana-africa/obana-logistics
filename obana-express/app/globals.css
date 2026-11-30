@@ -1,28 +1,58 @@
 @import "tailwindcss";
 
+/* Obana design tokens — navy from the logo, mint and amber as accents. */
+@theme {
+	--color-navy: #1b3b5f;
+	--color-navy-700: #234a75;
+	--color-navy-900: #10263e;
+	--color-navy-950: #0a1929;
+	--color-mint: #dcfbf9;
+	--color-mint-50: #f1fdfc;
+	--color-amber: #f5a524;
+	--color-ink: #0f1b2d;
+	--color-muted: #5b6478;
+	--color-line: #e6e9ef;
+	--color-canvas: #f7f8fb;
+
+	--font-sans: var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+	--font-display: var(--font-bricolage), var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+
+	--shadow-card: 0 1px 2px rgb(16 38 62 / 0.04), 0 8px 24px -12px rgb(16 38 62 / 0.14);
+	--shadow-lift: 0 24px 60px -20px rgb(16 38 62 / 0.35);
+}
+
 :root {
+	/* The app is designed for a light theme; keep form controls light too. */
+	color-scheme: light;
 	--background: #ffffff;
-	--foreground: #171717;
+	--foreground: #0f1b2d;
 }
 
-@theme inline {
-	--color-background: var(--background);
-	--color-foreground: var(--foreground);
-	--font-sans: var(--font-geist-sans);
-	--font-mono: var(--font-geist-mono);
-}
-
-@media (prefers-color-scheme: dark) {
-	:root {
-		--background: #0a0a0a;
-		--foreground: #ededed;
-	}
+html {
+	scroll-behavior: smooth;
+	-webkit-tap-highlight-color: transparent;
+	background: var(--background);
+	min-height: 100%;
 }
 
 body {
 	background: var(--background);
 	color: var(--foreground);
-	font-family: "Inter", sans-serif;
+	font-family: var(--font-sans);
+	-webkit-font-smoothing: antialiased;
+	min-height: 100%;
+	/* Stops the scroll chaining past the end of the page on iOS, which is what
+	   drags that empty area into view in the first place. */
+	overscroll-behavior-y: none;
+}
+
+/* The dashboard paints itself slate-50 while the document underneath stayed
+   white, so anywhere the shell did not reach — past the last card on a phone,
+   or the rubber-band at the end of a scroll — showed as a white band under the
+   tab bar. Scoped to the dashboard: the marketing pages are white by design and
+   have no business changing colour to fix a gap on a different screen. */
+body:has([data-dashboard-shell]) {
+	background: #f8fafc;
 }
 
 h1,
@@ -31,6 +61,60 @@ h3,
 h4,
 h5,
 h6 {
-	font-family: "Bricolage Grotesque", serif;
+	font-family: var(--font-display);
+	letter-spacing: -0.02em;
 }
-/* bg-[#1B3E5D] */
+
+/* Anchor jumps land below the sticky header. */
+[id] {
+	scroll-margin-top: 5.5rem;
+}
+
+/* Indeterminate loading bar (dashboard boot). */
+@keyframes slide {
+	0% {
+		transform: translateX(-100%);
+	}
+	100% {
+		transform: translateX(300%);
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	html {
+		scroll-behavior: auto;
+	}
+	*,
+	*::before,
+	*::after {
+		animation-duration: 0.01ms !important;
+		transition-duration: 0.01ms !important;
+	}
+}
+
+/* iOS Safari zooms the page in whenever a focused field's text is smaller than
+   16px, and it does not zoom back out afterwards — the user is left on a page
+   that has grown, scrolled sideways, with the rest of the form off-screen.
+   Everything here is set in Tailwind's text-sm (14px), so every field triggers
+   it.
+
+   Raising the font to 16px on touch screens is the only fix that does not take
+   pinch-zoom away from people who need it; maximum-scale=1 on the viewport also
+   stops the zoom, by disabling zooming altogether. Pointer: coarse keeps this
+   to touch devices, so the desktop type scale is untouched. */
+@media (pointer: coarse) {
+	input:not([type="checkbox"]):not([type="radio"]),
+	select,
+	textarea {
+		font-size: 16px;
+	}
+}
+
+/* A focused field on a phone is often behind the keyboard by the time it has
+   scrolled. Keeping a little room above it lands the label on screen too. */
+input,
+select,
+textarea {
+	scroll-margin-top: 6rem;
+	scroll-margin-bottom: 6rem;
+}
