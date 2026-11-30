@@ -5,6 +5,7 @@ const { currencyForCountry, ngnRate } = require('../helpers/fx')
 /* Zoho's naira-per-dollar rate, so the price the customer confirms, the summary
    they are sent and the message they receive all state the same dollars. */
 const { quoteCurrency, nairaPer } = require('../helpers/currencyRates')
+const { priceFromBrackets } = require('../helpers/lastMileBrackets')
 const axios = require('axios')
 const crypto = require('crypto')
 const { getCode } = require('country-list')
@@ -13,7 +14,8 @@ const { parsePhoneNumber } = require('libphonenumber-js');
 const util = require('../utility/utils.js');
 const querystring = require('node:querystring');
 const { cityBand, bandedPrice } = require('../seeds/cityBands');
-const { atLeastCityMinimum } = require('../seeds/pricing2026');
+const { atLeastCityMinimum, atLeastMinimum, tierFor } = require('../seeds/pricing2026');
+const { zoneOf, stateKey } = require('../seeds/repriceNigeria');
 
 
 require('dotenv').config()
@@ -680,6 +682,19 @@ const perKiloPrice = async (template, weight) => {
     const currency = String(meta.price_currency || 'NGN').toUpperCase()
     if (currency === 'NGN') return { base: rate * weight, currency, rate }
 
+    /* The rate the lane was priced at, where it states one.
+     *
+     * Without this the quote converted at whatever the books or the daily
+     * feed said at booking time, which is not the rate the person setting
+     * the lane saw or agreed. EUR 12/kg set against ~NGN 1,479 was quoted at
+     * NGN 1,207 — the books' rate, eight months old — a fifth under, with
+     * nothing on either screen explaining the gap. A lane that states its
+     * rate quotes at it, and the route and its own quote cannot disagree.
+     *
+     * A lane that states none is converted exactly as before. */
+    const stated = Number(meta.price_fx_naira_per_unit)
+    if (stated > 0) return { base: rate * weight * stated, currency, rate, nairaPerUnit: stated, rateFrom: 'lane' }
+
     const perUnit = await nairaPer(currency)
     /* No rate today means no price today, rather than a price in the wrong
        currency: quoting ₦10.09 where €10.09 was agreed is off by three
@@ -691,6 +706,95 @@ const perKiloPrice = async (template, weight) => {
     return { base: rate * weight * perUnit, currency, rate, nairaPerUnit: perUnit }
 }
 
+/**
+ * A priceable match for a lane that has no bracket covering this weight.
+ *
+ * priceTemplate returns the bracket it charged, and the rest of the quote
+ * reads that object — the ETA, the service charge, the weights. A lane
+ * priced per kilo does not need a bracket to have a price, but it does need
+ * one of these, so this builds the same shape out of what the lane does say.
+ *
+ * The delivery time comes from the heaviest bracket the lane has, because a
+ * 45 kg shipment on a table that stops at 25 takes at least as long as the
+ * heaviest thing the lane has quoted. Prices are filled in by the caller
+ * from the per-kilo figure.
+ */
+const matchFromRate = (template, weight) => {
+    const brackets = Array.isArray(template?.weight_brackets) ? template.weight_brackets : []
+    const heaviest = [...brackets].sort((a, b) => Number(a.max || 0) - Number(b.max || 0)).pop()
+    const percent = routeMarkupPercent(template)
+    return {
+        min: heaviest?.min ?? 0,
+        max: heaviest?.max ?? null,
+        eta: heaviest?.eta ?? null,
+        /* Said plainly: this weight is outside the lane's table and was
+           priced from its rate instead. The same flag the overweight branch
+           sets, so anything already reading it keeps working. */
+        is_overweight: true,
+        priced_without_bracket: true,
+        base_price: 0,
+        service_charge_percent: percent,
+        service_charge: 0,
+        price: 0,
+    }
+}
+
+/**
+ * What the fulfilment centre charges to receive goods, in naira.
+ *
+ * Stated alongside the freight rather than in place of it, so a caller can
+ * show the two apart and charge their sum. The shop and sales-partner
+ * checkouts hold the same figure for the orders they price without asking
+ * for a quote at all.
+ */
+const FULFILMENT_CENTRE_HANDLING_FEE = 2000;
+
+/**
+ * When a table may be stretched past its heaviest bracket, and how far.
+ *
+ * Extrapolating pro rata charges the per-kilo the top bracket implies —
+ * `price / max`. On the seeded ladder that is sound arithmetic from a sound
+ * number: Lagos Standard tops out at 20–50 kg for ₦9,000, so ₦180/kg, and
+ * 200 kg across Lagos quotes ₦39,600. That is a price a courier would
+ * recognise, and nothing should stop it.
+ *
+ * What went wrong had nothing to do with the weight. A cart of 195 units was
+ * matched to a lane whose heaviest bracket is ONE KILO, at ₦13,500 — so the
+ * implied rate was ₦13,500/kg, and 195 kg came to ₦2,895,751. The table was
+ * never evidence about heavy freight; it was a parcel price multiplied 195
+ * times.
+ *
+ * So the guard is on the BRACKET, not on the weight:
+ *
+ *   · a table whose heaviest bracket is lighter than MIN_EXTRAPOLATION_KG
+ *     has said nothing about a consignment and may not be stretched at all;
+ *   · a table that HAS a real heavy bracket may be stretched a long way,
+ *     because its implied rate is a real rate — but not indefinitely, since
+ *     at some point a road courier's price list stops being the right
+ *     instrument whatever it says.
+ *
+ * An earlier version of this capped the weight at 5x the top bracket, which
+ * got the cause wrong: it would have refused a legitimate 300 kg Lagos job
+ * (6x, ₦59,401) while still allowing 195 kg on the 1 kg lane (195x — no,
+ * refused, but for the wrong reason, and the lane stayed broken for every
+ * weight under 5 kg).
+ *
+ * Either way the lane falls through to its per-kilo rate if it states one —
+ * a rate IS a claim about any weight — and otherwise answers with no price,
+ * which a checkout can turn into "ask us".
+ */
+const MIN_EXTRAPOLATION_KG = (() => {
+    const raw = process.env.ROUTE_MIN_EXTRAPOLATION_KG;
+    const n = raw === undefined || raw === '' ? NaN : Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : 10;
+})();
+
+const OVERWEIGHT_FACTOR_MAX = (() => {
+    const raw = process.env.ROUTE_OVERWEIGHT_FACTOR_MAX;
+    const n = raw === undefined || raw === '' ? NaN : Number(raw);
+    return Number.isFinite(n) && n >= 1 ? n : 20;
+})();
+
 const priceTemplate = (template, weight) => {
     const brackets = template.weight_brackets || [];
     if (brackets.length === 0) return null;
@@ -700,6 +804,25 @@ const priceTemplate = (template, weight) => {
     const isOverweight = !bracket;
     if (!bracket) bracket = sortedByMax[sortedByMax.length - 1];
 
+    /* Said once, with the numbers, because the next person asking "where did
+       2.9 million come from" should find it in the log rather than have to
+       re-derive it from this function. */
+    const heaviest = Number(bracket.max || 0);
+    if (isOverweight && heaviest > 0) {
+        if (heaviest < MIN_EXTRAPOLATION_KG) {
+            console.warn(
+                `[routes] this lane's heaviest bracket is ${heaviest}kg at ₦${Number(bracket.price || 0)} — ₦${Math.round(Number(bracket.price || 0) / heaviest)}/kg, a parcel price. It says nothing about ${weight}kg, so no price from its table; give the lane a per-kilo rate or a heavier bracket`
+            );
+            return null;
+        }
+        if (weight > heaviest * OVERWEIGHT_FACTOR_MAX) {
+            console.warn(
+                `[routes] ${weight}kg is ${(weight / heaviest).toFixed(1)}x this lane's heaviest bracket (${heaviest}kg) — past where a courier price list is the right instrument; no price from its table`
+            );
+            return null;
+        }
+    }
+
     const maxWeight = Number(bracket.max || 0);
     const basePrice = Number(bracket.price || 0);
 
@@ -708,6 +831,18 @@ const priceTemplate = (template, weight) => {
     if (isOverweight && maxWeight > 0) {
         base = basePrice + ((weight - maxWeight) * basePrice) / maxWeight;
         match.is_overweight = true;
+        /* What the number was made of, carried on the quote.
+           A price that looks wrong for the distance is almost always a weight
+           nobody expected, and until these were here the only way to find that
+           out was to re-derive the arithmetic by hand. */
+        match.bracket_max = maxWeight;
+        match.chargeable_weight = weight;
+        match.over_bracket_factor = Math.round((weight / maxWeight) * 10) / 10;
+        /* The rate this lane's own table implies, which is the number that
+           decides whether an extrapolated quote is sane. ₦180/kg is a
+           courier moving a consignment; ₦13,500/kg is a parcel price being
+           multiplied, and it is visible here before anyone pays it. */
+        match.implied_rate_per_kg = Math.round(basePrice / maxWeight);
     }
 
     /* Obana's service charge, as its own figure rather than folded into the
@@ -892,6 +1027,25 @@ const lastMileFor = async (routeTemplates, arrival, destinationState, destinatio
        kilo — which reproduces 585,000 at exactly one weight and nothing else,
        and lands on 585,001 after rounding even there. Checked before the rate,
        because a lane that states an amount has said the more specific thing. */
+    /* By weight, where the lane says so. The most specific thing a lane can
+       state about this leg — 0–35 kg costs one thing, 35–245 another — so it
+       is read before the single amount and before any rate. A lane without
+       brackets returns null here and is priced exactly as it was. */
+    const byWeight = priceFromBrackets(template?.metadata?.last_mile_brackets, weight)
+    if (byWeight) {
+        return {
+            from: arrival.city,
+            base_price: byWeight.price,
+            price: byWeight.price,
+            service_level: serviceLevel,
+            transport_mode: 'road',
+            eta: byWeight.eta,
+            /* Carried through so a quote can say the weight was past the
+               lane's table and priced up from it. */
+            is_overweight: byWeight.is_overweight
+        }
+    }
+
     const flat = Number(template?.metadata?.last_mile_flat)
     if (flat > 0) {
         return {
@@ -931,9 +1085,6 @@ const laneOptions = async (routeTemplates, origin_state, origin_country, destina
         const service = bookableService(template)
         const key = `${service.transport_mode}|${service.service_level}`
         if (seen.has(key)) continue
-        const match = priceTemplate(template, weight)
-        if (!match || !(Number(match.price) > 0)) continue
-
         /* A lane priced by the kilo in its own currency overrides the bracket
            it would otherwise have used. The handling charge is then worked out
            on that figure, so the split still adds to the total. */
@@ -946,10 +1097,28 @@ const laneOptions = async (routeTemplates, origin_state, origin_country, destina
                   weight,
               )
             : null
+        const byKilo = typedRate || await perKiloPrice(template, weight)
+
+        /* Priced from whatever the lane actually has.
+         *
+         * The bracket table used to decide whether the lane was offered at
+         * all: priceTemplate ran first and anything it could not price was
+         * skipped before the per-kilo rate was ever consulted. So a lane
+         * whose brackets stop at 25 kg had no price for a 45 kg shipment and
+         * showed as "no route" — even though it states a rate per kilo that
+         * answers every weight there is. The customer was told the lane does
+         * not exist because one of its two prices did not cover them.
+         *
+         * The rate is the lane's price and the brackets are its fallback, so
+         * the lane is offered when EITHER can price the weight. Only a lane
+         * with neither is skipped, which is a lane with no price at all. */
+        const match = priceTemplate(template, weight) || (byKilo ? matchFromRate(template, weight) : null)
+        if (!match) continue
+        if (!(Number(match.price) > 0) && !byKilo) continue
+
         if (overrides?.handlingPercent !== null && overrides?.handlingPercent !== undefined) {
             match.service_charge_percent = overrides.handlingPercent
         }
-        const byKilo = typedRate || await perKiloPrice(template, weight)
         /* Quoted as a job: the amount is the crossing, whatever it weighs. */
         if (!typedRate && overrides?.freight) {
             match.base_price = Math.ceil(Number(overrides.freight))
@@ -959,7 +1128,14 @@ const laneOptions = async (routeTemplates, origin_state, origin_country, destina
             match.base_price = Math.ceil(kobo(byKilo.base))
             match.service_charge = Math.ceil(kobo((match.base_price * match.service_charge_percent) / 100))
             match.price = match.base_price + match.service_charge
-            match.priced_per_kg = { rate: byKilo.rate, currency: byKilo.currency }
+            match.priced_per_kg = {
+                rate: byKilo.rate,
+                currency: byKilo.currency,
+                /* So the confirm screen converts at the same rate the price
+                   was worked out at, rather than looking one up again. */
+                naira_per_unit: byKilo.nairaPerUnit ?? null,
+                rate_from: byKilo.rateFrom ?? 'feed',
+            }
         }
         seen.add(key)
 
@@ -998,6 +1174,41 @@ const laneOptions = async (routeTemplates, origin_state, origin_country, destina
                 service.service_level,
                 band,
             )
+        }
+
+        /* The floor for a journey that leaves the state.
+         *
+         * MINIMUM_BASE has carried a floor for every tier since it was
+         * written — ₦5,500 Standard for Lagos → Port Harcourt, ₦7,000 for
+         * Lagos → Kano — and only the intra-state one was ever applied,
+         * because atLeastMinimum was reachable solely through
+         * atLeastCityMinimum inside the sameState branch. So a lane whose
+         * brackets were set low, or whose lightest bracket covers a 0.2 kg
+         * parcel, quoted a three-hundred-kilometre run at whatever its table
+         * said and nothing stopped it: the one journey with a real floor in
+         * the price list was the only one not getting it.
+         *
+         * Never over a figure a person typed. A rate agreed with a customer,
+         * a freight amount or a per-kilo price is what was agreed, and a
+         * floor has no more business moving it than a city band does — the
+         * same guard the branch above uses, for the same reason.
+         *
+         * A lane whose states are not both known falls through untouched,
+         * so nothing outside Nigeria and nothing unmappable changes. */
+        if (!sameState && !typedRate && !byKilo && !overrides?.freight) {
+            const tier = tierFor({
+                sameState: false,
+                originZone: zoneOf(stateKey(origin_state)),
+                destinationZone: zoneOf(stateKey(destination_state)),
+            })
+            if (tier !== null) {
+                match.interstate_tier = tier
+                match.base_price = atLeastMinimum(
+                    match.base_price ?? match.price,
+                    service.service_level,
+                    tier,
+                )
+            }
         }
 
         /* The charge follows whichever base and percent ended up in play. */
@@ -1186,8 +1397,22 @@ const withUsdRate = async (results, deliveryAddress, requestPickup) => {
         formatCountryCode(pickupOf(crossing)?.country),
         formatCountryCode((crossing.delivery_address || deliveryAddress)?.country)
     )
-    if (!(nairaPerUnit > 0)) return results
-    return results.map((r) => ({ ...r, base_currency: code, naira_per_base: nairaPerUnit }))
+
+    /* The lane's own rate wins the caption too.
+     *
+     * The price came from the lane and this line explained it, so the two
+     * reading differently is worse than either being wrong on its own: the
+     * screen showed "Converted at EUR 1 = NGN 1,207" above figures worked
+     * out at a different rate, and the arithmetic did not check out for
+     * anyone who tried. Only when the lane is priced in the currency the
+     * screen is leading with — otherwise the caption is about money the
+     * lane says nothing about. */
+    const lane = crossing.match?.priced_per_kg
+    const stated = lane && String(lane.currency || '').toUpperCase() === code ? Number(lane.naira_per_unit) : 0
+    const perBase = stated > 0 ? stated : nairaPerUnit
+
+    if (!(perBase > 0)) return results
+    return results.map((r) => ({ ...r, base_currency: code, naira_per_base: perBase }))
 }
 
 /**
@@ -1210,8 +1435,40 @@ const currencyRate = async (req, res) => {
            it has and says the conversion is unavailable. */
         return res.status(503).send(utils.responseError(`No ${code} rate is available right now`, 503))
     }
-    return res.send({ status: true, data: { currency: code, naira_per_unit: nairaPerUnit } })
+    /* Where the figure came from and when, because a conversion an admin
+       cannot date is one they have to take on trust — and the rate that was
+       eight months stale looked exactly like today's until someone checked. */
+    const meta = await ngnRate(code).catch(() => null)
+    return res.send({
+        status: true,
+        data: {
+            currency: code,
+            naira_per_unit: nairaPerUnit,
+            as_of: meta?.as_of ?? null,
+            source: meta?.source ?? null,
+        },
+    })
 }
+
+/**
+ * The charges a lane falls back to when it names none of its own.
+ *
+ * The route form shows what a shipment will be billed, and that figure
+ * includes Obana's charge — which lives in an environment variable the
+ * browser cannot read. Hardcoding a copy of it in the form would make the
+ * preview right until the day somebody changed the setting, and wrong
+ * silently thereafter. So the server says what it is.
+ *
+ * Read-only, and it exposes nothing a route row does not already show.
+ */
+const pricingDefaults = async (_req, res) =>
+    res.send({
+        status: true,
+        data: {
+            service_charge_percent: routeMarkupPercent(),
+            last_mile_rate_per_kg: Number(process.env.LAST_MILE_RATE_PER_KG) > 0 ? Number(process.env.LAST_MILE_RATE_PER_KG) : 0,
+        },
+    })
 
 const matchTemplate = async (req, res) => {
     let { transport_mode, service_level, delivery_address, items, weight, pickup_address } = req.body
@@ -1303,21 +1560,38 @@ const matchTemplate = async (req, res) => {
         if (selectedTemplateMatch) {
             const { template, match, exact } = selectedTemplateMatch
             match.price = Math.ceil(Number(match.price))
-            // Apply N2000 flat rate if it's a domestic Nigerian shipment AND delivery is to Fulfilment Centre
+            /* Delivery INTO the fulfilment centre is a delivery.
+             *
+             * It used to be a flat NGN 2,000: the lane price was computed from
+             * the weight brackets and then thrown away, along with the service
+             * charge, for every domestic order collected at the centre. So Aba
+             * → Lagos with 61.5 kg on it — a 20-50 kg bracket at NGN 33,000,
+             * extrapolated past its top — was sold for two thousand naira, and
+             * a vendor on the next street was sold for the same. The weight
+             * and the distance stopped mattering at exactly the point they
+             * matter most.
+             *
+             * The lane now prices this leg the way it prices every other, and
+             * the handling fee is stated separately rather than substituted:
+             * it is what the centre charges to receive the goods, which is a
+             * different thing from carrying them there, and the two belong on
+             * two lines. Callers add it to the freight and show both — see the
+             * shop checkout, which does exactly that.
+             *
+             * `is_fulfilment_centre_handling_fee` is deliberately no longer
+             * set: it suppressed the lane's other service options, which were
+             * suppressed only because there was no real lane price to offer
+             * them against. */
             if (isDomesticNigeria && isDeliveryToFulfilmentCentre) {
-                match.price = 2000;
-                match.is_fulfilment_centre_handling_fee = true;
-                /* A flat handling fee is the whole of it. The split belonged to
-                   the route price this replaced, and leaving it would show two
-                   parts that do not add up to the two thousand being charged. */
-                match.base_price = 2000;
-                match.service_charge = 0;
-                match.service_charge_percent = 0;
+                match.fulfilment_centre_delivery = true;
+                match.fulfilment_centre_handling_fee = FULFILMENT_CENTRE_HANDLING_FEE;
             }
             match.estimated_delivery = deliveryTimeRange(match.eta)
-            const laneChoices = match.is_fulfilment_centre_handling_fee
-                ? []
-                : await laneOptions(routeTemplates, originState, originCountry, destinationState, destinationCountry, groupWeight, {
+            /* Every service the lane sells. A delivery into the fulfilment
+               centre used to be excluded from this, because its price was a
+               flat fee and there was no real figure to offer the alternatives
+               against. There is one now. */
+            const laneChoices = await laneOptions(routeTemplates, originState, originCountry, destinationState, destinationCountry, groupWeight, {
                     originCountry: group.pickup_address?.country || originCountry,
                     destinationCountry: delivery_address?.country || destinationCountry,
                     destinationCity: delivery_address?.city || delivery_address?.state || '',
@@ -1832,6 +2106,7 @@ const quoteForAddresses = async ({ pickup, delivery, weight, declared = 0, arriv
 
 module.exports = {
     currencyRate,
+    pricingDefaults,
     buildTemplateMatch,
     laneTemplates,
     laneOptions,
