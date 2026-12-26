@@ -795,12 +795,113 @@ const OVERWEIGHT_FACTOR_MAX = (() => {
     return Number.isFinite(n) && n >= 1 ? n : 20;
 })();
 
+/**
+ * The cheapest a consignment can be sent for on this lane's freight bands.
+ *
+ * The weight-break rule every carrier uses: a tariff names a rate at each
+ * break, and the shipment pays the LOWER of "my weight at my rate" and "the
+ * next break's weight at its cheaper rate". That is why 75 kg is quoted as
+ * though it were 100 kg whenever 100 kg costs less — and it is what keeps the
+ * curve from ever charging more for a heavier load.
+ *
+ * Only bands that carry rate_per_kg take part. A lane without them — a
+ * negotiated rate, an international forwarder's quote, anything seeded before
+ * this existed — has no freight bands and is priced exactly as it was.
+ */
+/**
+ * The divisor that turns a box into a weight.
+ *
+ * Every carrier bills the GREATER of what a shipment weighs and what it
+ * occupies, because a van fills up long before it reaches its axle limit. The
+ * figure is cm³ per kilo: 5000 is the road and express standard that DHL,
+ * FedEx, UPS and the Nigerian couriers that publish one all use, and 6000 is
+ * the IATA air convention. 5000 here, overridable per deployment.
+ *
+ * Nothing is charged on volume unless dimensions are actually supplied, so a
+ * caller that knows only the weight is quoted exactly as it was before.
+ */
+const VOLUMETRIC_DIVISOR = (() => {
+    const raw = process.env.ROUTE_VOLUMETRIC_DIVISOR;
+    const n = raw === undefined || raw === '' ? NaN : Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : 5000;
+})();
+
+/**
+ * What this shipment is billed on: its weight, or its size, whichever is more.
+ *
+ * Returns the actual weight unchanged when there are no usable dimensions,
+ * which is the case for every caller that exists today.
+ */
+const chargeableWeight = (actualKg, dims) => {
+    const actual = Number(actualKg) || 0;
+    const l = Number(dims?.length), w = Number(dims?.width), h = Number(dims?.height);
+    if (![l, w, h].every((v) => Number.isFinite(v) && v > 0)) {
+        return { weight: actual, actual_weight: actual, volumetric_weight: null, billed_on: 'actual' };
+    }
+    const volumetric = Math.round(((l * w * h) / VOLUMETRIC_DIVISOR) * 100) / 100;
+    const billed = Math.max(actual, volumetric);
+    return {
+        weight: billed,
+        actual_weight: actual,
+        volumetric_weight: volumetric,
+        volumetric_divisor: VOLUMETRIC_DIVISOR,
+        billed_on: volumetric > actual ? 'volume' : 'actual',
+    };
+};
+
+const freightBreakPrice = (brackets, weight) => {
+    const breaks = (Array.isArray(brackets) ? brackets : []).filter(
+        (b) => Number(b?.rate_per_kg) > 0
+    );
+    if (breaks.length === 0) return null;
+
+    let best = null;
+    let chosen = null;
+    for (const b of breaks) {
+        /* max(weight, min) is the break rule: a lighter shipment may be
+           charged as if it reached this break, never as less than it. */
+        const billable = Math.max(Number(weight), Number(b.min) || 0);
+        const price = billable * Number(b.rate_per_kg);
+        if (best === null || price < best) {
+            best = price;
+            chosen = { ...b, chargeable_weight: billable };
+        }
+    }
+    return chosen === null ? null : { price: best, bracket: chosen };
+};
+
 const priceTemplate = (template, weight) => {
     const brackets = template.weight_brackets || [];
     if (brackets.length === 0) return null;
 
     const sortedByMax = [...brackets].sort((a, b) => Number(a.max || 0) - Number(b.max || 0));
-    let bracket = sortedByMax.find((b) => weight <= Number(b.max || Number.POSITIVE_INFINITY));
+    /* A parcel band covers this weight only if it is a flat band. A freight
+       band's `price` is its top, not what this weight costs, so matching one
+       here would charge a 60 kg job the 100 kg price. */
+    let bracket = sortedByMax.find(
+        (b) => !(Number(b?.rate_per_kg) > 0) && weight <= Number(b.max || Number.POSITIVE_INFINITY)
+    );
+
+    /* Past the parcel table, and the lane states freight rates: price it as
+       freight. This is the branch that replaces stretching the top parcel
+       band pro rata, which froze the per-kilo at its 20-50 kg figure and is
+       how half a tonne to Abuja came to ₦330,000. */
+    if (!bracket) {
+        const freight = freightBreakPrice(brackets, weight);
+        if (freight) {
+            const percent = routeMarkupPercent(template);
+            const kobo = (v) => Math.round(v * 100) / 100;
+            const match = { ...freight.bracket };
+            match.base_price = Math.ceil(kobo(freight.price));
+            match.service_charge_percent = percent;
+            match.service_charge = Math.ceil(kobo((match.base_price * percent) / 100));
+            match.price = match.base_price + match.service_charge;
+            match.priced_as_freight = true;
+            match.implied_rate_per_kg = Math.round(match.base_price / Number(weight));
+            return match;
+        }
+    }
+
     const isOverweight = !bracket;
     if (!bracket) bracket = sortedByMax[sortedByMax.length - 1];
 
@@ -1968,7 +2069,14 @@ const publicQuote = async (req, res) => {
     if (!hasPlace(origin) || !hasPlace(destination)) {
         return res.status(400).send(utils.responseError('Choose the country, state and city for both pickup and delivery'))
     }
-    const weight = Number(body.weight_kg)
+    const declaredWeight = Number(body.weight_kg)
+    if (!Number.isFinite(declaredWeight) || declaredWeight < 0.1) {
+        return res.status(400).send(utils.responseError('Weight must be between 0.1 and 1000 kg'))
+    }
+    /* Billed on size when the box is bigger than its weight suggests. Callers
+       that send no dimensions are quoted on weight exactly as before. */
+    const billing = chargeableWeight(declaredWeight, body.dimensions_cm)
+    const weight = billing.weight
     if (!Number.isFinite(weight) || weight < 0.1 || weight > 1000) {
         return res.status(400).send(utils.responseError('Weight must be between 0.1 and 1000 kg'))
     }
@@ -2002,6 +2110,12 @@ const publicQuote = async (req, res) => {
             // Carried to booking so nothing is re-entered after sign-up; null if saving failed.
             reference: saved ? saved.reference : null,
             currency: 'NGN',
+            /* So a customer asking "why is this more than it weighs" can be
+               shown the answer rather than told to trust the number. */
+            chargeable_weight: billing.weight,
+            actual_weight: billing.actual_weight,
+            volumetric_weight: billing.volumetric_weight,
+            billed_on: billing.billed_on,
             display_currency: fx ? wanted : 'NGN',
             fx: fx ? { rate: fx.rate, as_of: fx.as_of, source: fx.source } : null,
             options,

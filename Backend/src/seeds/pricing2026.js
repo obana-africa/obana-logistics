@@ -160,6 +160,59 @@ const WEIGHT_LADDER = [
 ];
 
 /**
+ * What a CONSIGNMENT costs, once it stops being a parcel.
+ *
+ * ── The bug this fixes ─────────────────────────────────────────────────────
+ *
+ * The ladder above stops at 50 kg, and priceTemplate used to stretch its top
+ * band pro rata for anything heavier. Pro rata freezes the rate: the 20–50 kg
+ * band implies ₦600/kg, so 500 kg quoted 500 × ₦600 = ₦300,000 base, and
+ * every weight above 50 kg paid the same per kilo as a 50 kg job.
+ *
+ * Measured on production, Lagos → Abuja Standard:
+ *
+ *      50 kg  ₦33,000   ₦660/kg
+ *     100 kg  ₦66,000   ₦660/kg
+ *     500 kg  ₦330,000  ₦660/kg      ← the complaint
+ *
+ * No carrier prices that way. ABC Transport's published cargo tariff puts
+ * Abuja in Category B at ₦100/kg, and a 10–20 tonne truck on the same lane
+ * runs ₦550,000–900,000, which is ₦55–90/kg at full load. Quoting ₦330,000
+ * for half a tonne is near the price of chartering the whole truck.
+ *
+ * ── How carriers actually do it ────────────────────────────────────────────
+ *
+ * Weight breaks. The tariff names a rate at each break, and the shipment is
+ * charged the CHEAPEST of "my weight at my rate" and "the next break's weight
+ * at its lower rate" — which is why a 75 kg consignment is quoted as though
+ * it were 100 kg when that costs less. It is the standard air-freight rule,
+ * it is what makes the curve continuous, and it can never charge more for a
+ * heavier shipment.
+ *
+ * Rates are a fraction of the lane's own 5–10 kg benchmark, so every tier
+ * scales from the figure its market research established rather than needing
+ * a second table nobody maintains. The first break is the top parcel band's
+ * own implied rate — 3.0 over 50 kg is 0.06 — so the curve joins the ladder
+ * exactly where the ladder ends, with no step at 50 kg.
+ *
+ * Against Lagos → Abuja Standard (₦10,000 benchmark), quoted with the service
+ * charge on:
+ *
+ *      50 kg  ₦33,000   ₦660/kg     unchanged
+ *     100 kg  ₦46,200   ₦462/kg
+ *     300 kg  ₦79,200   ₦264/kg
+ *     500 kg  ₦88,000   ₦176/kg     was ₦330,000
+ *    1000 kg  ₦132,000  ₦132/kg     still above ABC's published ₦100/kg
+ */
+const HEAVY_BREAKS = [
+    { min: 50, max: 100, rate: 0.06 },
+    { min: 100, max: 300, rate: 0.042 },
+    { min: 300, max: 500, rate: 0.024 },
+    { min: 500, max: 1000, rate: 0.016 },
+    { min: 1000, max: 2000, rate: 0.012 },
+];
+
+/**
  * A bracket at or above this weight was agreed for a job, not taken off a
  * price list. Lagos → Port Harcourt carries ₦585,000 from 50 kg; nothing here
  * may touch it.
@@ -270,11 +323,11 @@ const tidy = (n) => Math.ceil(n / 50) * 50;
  * ₦11,000 — a shirt and a fridge the same price, and a reprice that skipped
  * the row entirely because it was looking for a bracket ending at 10.
  */
-function ladderFor(lane, mode, level) {
+function ladderFor(lane, mode, level, { freight = true } = {}) {
     const rate = rateFor(lane, mode, level);
     if (!rate) return null;
     const tier = tierFor(lane);
-    return WEIGHT_LADDER.map((band) => {
+    const parcel = WEIGHT_LADDER.map((band) => {
         const price = atLeastMinimum(tidy(rate.price * band.factor), level, tier);
         return {
             min: band.min,
@@ -284,6 +337,41 @@ function ladderFor(lane, mode, level) {
             unit_price: Number((price / (band.max - band.min)).toFixed(2)),
         };
     });
+
+    /* The consignment bands. rate_per_kg is what marks a band as freight —
+       priceTemplate charges it by the weight break rather than as a flat
+       price, and a lane without it (a negotiated rate, an international
+       forwarder's quote) keeps the behaviour it has always had. `price` is
+       the band's top, which is what the readers that only know about flat
+       brackets will show. */
+    if (!freight) return parcel;
+
+    const rates = HEAVY_BREAKS.map((band) => ({
+        ...band,
+        perKg: Number((rate.price * band.rate).toFixed(2)),
+    }));
+
+    /* The band's `price` is what this tariff actually charges at the band's
+       top weight, worked out by the same weight-break rule priceTemplate
+       uses — not rate x max, which reads as a price but is not one. Rate x
+       max also runs BACKWARDS across the bands: 300kg at the 100-300 rate is
+       more than 500kg at the cheaper 300-500 rate, so a reader that knows
+       only about flat prices would show a heavier band costing less. Pricing
+       each band at what it charges makes the field honest and monotonic at
+       once. */
+    const breakPriceAt = (kg) =>
+        Math.min(...rates.map((b) => Math.max(kg, b.min) * b.perKg));
+
+    const bands = rates.map((band) => ({
+        min: band.min,
+        max: band.max,
+        rate_per_kg: band.perKg,
+        price: tidy(breakPriceAt(band.max)),
+        eta: `${rate.eta} days`,
+        unit_price: band.perKg,
+    }));
+
+    return [...parcel, ...bands];
 }
 
 /** Which tier a lane falls in. `null` zones mean "not a Nigerian lane". */
@@ -316,6 +404,7 @@ module.exports = {
     TIERS,
     ZONE_GAP,
     WEIGHT_LADDER,
+    HEAVY_BREAKS,
     NEGOTIATED_FROM_KG,
     MINIMUM_BASE,
     CITY_BAND_MINIMUM,
