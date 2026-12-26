@@ -108,13 +108,20 @@ function repriceRoute(row) {
     const lane = laneOf(row);
     if (!lane) return null;
 
-    const ladder = ladderFor(lane, row.transport_mode, row.service_level);
-    if (!ladder) return null;
-
     const existing = Array.isArray(row.weight_brackets) ? row.weight_brackets : [];
     const negotiated = existing.filter(
         (b) => Number(b?.min ?? 0) >= NEGOTIATED_FROM_KG
     );
+
+    /* A lane with a negotiated heavy bracket gets no generic freight bands.
+       Lagos -> Port Harcourt carries ₦585,000 from 50 kg because somebody
+       agreed it for a job; dropping a ₦240/kg band beside it would quietly
+       undercut that figure, which is the opposite of leaving it alone. */
+    const ladder = ladderFor(lane, row.transport_mode, row.service_level, {
+        freight: negotiated.length === 0,
+    });
+    if (!ladder) return null;
+
     const next = [...ladder, ...negotiated];
 
     const same = JSON.stringify(existing) === JSON.stringify(next);
